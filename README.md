@@ -18,6 +18,8 @@ Run the tests with:
 python -m unittest discover -s tests -v
 ```
 
+https://www.loom.com/share/4c4d63deb07a400c98d556d1a610e9d6
+
 ## Notes from working with the data
 
 I used `meta.json.now` as the current time throughout. That matters for sessions such as S006, which is marked scheduled even though it has already happened, and S007, whose `Z` timestamp converts to 11:30 a.m. IST—less than 12 hours away. S009 is cancelled despite having a future date, so it appears only when no session status filter is used. S057 is duplicated in the source; the service returns it once. S068 falls within the winter break, so moving a session into that period is refused.
