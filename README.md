@@ -1,32 +1,36 @@
 # Alcovia Tool Service
 
-## Run
+This project is a small FastAPI service for the eight tools in the assignment. It uses the supplied JSON files and does not connect to a language model.
 
-With dependencies from `requirements.txt` installed, start the service:
+## Run it
+
+After installing the packages listed in `requirements.txt`, start the service with:
 
 ```powershell
 python app.py
 ```
 
-The API is at `http://127.0.0.1:8000`; Swagger UI is at `/docs`.
+Open `http://127.0.0.1:8000/docs` to try the endpoints in Swagger.
 
-Run the tests:
+Run the tests with:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-## Data findings and decisions
+## Notes from working with the data
 
-- `meta.json.now` is authoritative. `S006` is marked scheduled but its start has passed; `S007` uses `Z` and starts at 11:30 IST, less than 12 hours away. Past/upcoming filters use parsed start times, and rescheduling requires the current and new starts to be at least 12 hours away.
-- `S009` is cancelled but future-dated: it appears only without a status filter. `S057` is an identical duplicate and is returned once. `S068` falls inside the 30 December–3 January break; new reschedule dates in that range are refused.
-- `S010` and `S012` contain private notes. Tool responses expose family-safe summaries only.
-- `ST011`'s source name has leading whitespace and lowercase letters; names are trimmed and title-cased (`Aarav Khanna`). The lowercase student ID in `L010` is normalized for matching.
-- Progress includes `DD/MM/YYYY` dates; they are interpreted day-first and returned as ISO dates. `L057` conflicts with ST002's roadmap, so the two source records are kept separate rather than silently reconciling them.
-- `F002`/`F017` and `F003`/`F018` are duplicate questions with changed answers. Search keeps the newest updated entry before ranking. Internal FAQs are coach-only.
-- `ST013` is paused; status is reported, but access still follows the normal role/student relationships. `ST015` is new and has no roadmap, so roadmap requests return `not_found`; progress is an empty list.
+I used `meta.json.now` as the current time throughout. That matters for sessions such as S006, which is marked scheduled even though it has already happened, and S007, whose `Z` timestamp converts to 11:30 a.m. IST—less than 12 hours away. S009 is cancelled despite having a future date, so it appears only when no session status filter is used. S057 is duplicated in the source; the service returns it once. S068 falls within the winter break, so moving a session into that period is refused.
 
-## Not handled / assumptions
+Some session records contain staff notes that should not be shown to families. In particular, notes on S010 and S012 stay out of tool responses; only family-safe summaries are returned.
 
-- A paused status alone does not revoke access or block tools; no such rule is specified in the data or assignment.
-- Conflicting roadmap and progress records are not automatically reconciled; callers receive each through its own tool.
+I also normalised the whitespace and casing in ST011's name to display “Aarav Khanna,” and made student-ID matching handle the lowercase ID in progress entry L010. Progress dates written as `DD/MM/YYYY` are read day-first and returned in ISO format.
+
+L057 says a milestone is still pending, while ST002's roadmap marks it done. I kept those records separate rather than guessing which one is correct. The FAQ data has similar conflicts: F017 and F018 are newer versions of F002 and F003, so searches use the most recently updated duplicate. Internal FAQs are available only to coaches.
+
+ST013 is marked paused, but the data does not say that this removes access, so the usual role-based access rules still apply. ST015 has no roadmap yet; roadmap requests return `not_found`, and progress requests return an empty list.
+
+## Assumptions
+
+- A paused status is shown to callers but does not, by itself, block access or actions.
+- Roadmap and progress records are independent sources; the service does not reconcile contradictions between them.
