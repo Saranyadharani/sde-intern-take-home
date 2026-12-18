@@ -1,9 +1,9 @@
-import copy
 import json
+import logging
 import os
 import threading
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import uvicorn
@@ -11,6 +11,13 @@ from fastapi import Body, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+
+RESCHEDULE_NOTICE_HOURS = 12
+MAX_MONTHLY_RESCHEDULES = 3
+WINTER_BREAK_START = date(2026, 12, 30)
+WINTER_BREAK_END = date(2027, 1, 3)
+SESSION_DURATION_MINUTES = 45
+ASIA_KOLKATA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(ROOT, "data")
@@ -47,38 +54,40 @@ class DataStore:
 
 
 STORE = DataStore()
+LOGGER = logging.getLogger(__name__)
+FORBIDDEN_MESSAGE = "Caller cannot access this resource"
 
 
 TOOL_DESCRIPTIONS = [
     {
         "name": "list_students",
-        "description": "List the students the authenticated caller is allowed to act for. Use an optional case-insensitive name filter.",
+        "description": "Use when you need to identify which students the authenticated caller can access. The caller_id and role come from the logged-in app, not from user text. Optionally filter by a case-insensitive name from the user's request. Returns students with student_id, normalized name, grade, coach_id and status; no matching visible name returns an empty list. Errors: forbidden means the caller is unknown for that role or not allowed; invalid_request means arguments or identity fields are invalid.",
         "arguments": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Optional name or name fragment to search."}
+                "name": {"type": "string", "description": "Optional name or name fragment supplied by the user; matching ignores case and surrounding whitespace."}
             },
             "additionalProperties": False
         }
     },
     {
         "name": "get_roadmap",
-        "description": "Get the goals and milestones for one student the caller is allowed to see.",
+        "description": "Use when the user asks about one student's goals or milestones. Use caller_id and role from the authenticated app, never from user text. Returns the roadmap's student_id, updated_at, goals, and each goal's milestones (milestone_id, title, status and due_date). Errors: forbidden means the caller is not allowed to access the student or the ID is unknown; invalid_request means arguments are invalid; needs_clarification means ask which authorized student; not_found means no roadmap exists yet.",
         "arguments": {
             "type": "object",
-            "properties": {"student_id": {"type": "string"}},
+            "properties": {"student_id": {"type": "string", "description": "The target student's ID, selected from list_students."}},
             "required": ["student_id"],
             "additionalProperties": False
         }
     },
     {
         "name": "list_sessions",
-        "description": "List sessions for one authorized student. Status is 'upcoming', 'past', or omitted for all sessions.",
+        "description": "Use to answer questions about one student's sessions. Use caller_id and role from the authenticated app, never from user text. Returns sessions ordered by start time with session_id, student_id, type, mentor_name, start, duration_min, stored status and family-safe summary; never includes internal notes. 'upcoming' includes scheduled sessions at or after meta.json now; 'past' includes any session whose start is before now; omit status for all sessions. Errors: forbidden means the caller is not allowed or the ID is unknown; invalid_request means arguments or stored dates are invalid; needs_clarification means ask which authorized student.",
         "arguments": {
             "type": "object",
             "properties": {
-                "student_id": {"type": "string"},
-                "status": {"type": "string", "enum": ["upcoming", "past"]}
+                "student_id": {"type": "string", "description": "The target student's ID, selected from list_students."},
+                "status": {"type": "string", "enum": ["upcoming", "past"], "description": "Optional time filter: upcoming, past, or omit this argument for all sessions."}
             },
             "required": ["student_id"],
             "additionalProperties": False
@@ -86,13 +95,13 @@ TOOL_DESCRIPTIONS = [
     },
     {
         "name": "get_progress",
-        "description": "Get dated progress entries for one authorized student. Dates are inclusive and may be YYYY-MM-DD or DD/MM/YYYY.",
+        "description": "Use when the user asks for a student's logged progress. Use caller_id and role from the authenticated app, never from user text. Returns entries with log_id, student_id, ISO date and text, sorted earliest first. A supplied date range is inclusive. Errors: forbidden means the caller is not allowed or the ID is unknown; invalid_request means an argument, date range or stored date is invalid; needs_clarification means ask which authorized student.",
         "arguments": {
             "type": "object",
             "properties": {
-                "student_id": {"type": "string"},
-                "from": {"type": "string", "description": "Inclusive start date."},
-                "to": {"type": "string", "description": "Inclusive end date."}
+                "student_id": {"type": "string", "description": "The target student's ID, selected from list_students."},
+                "from": {"type": "string", "description": "Optional inclusive start date supplied by the user, in YYYY-MM-DD or DD/MM/YYYY format."},
+                "to": {"type": "string", "description": "Optional inclusive end date supplied by the user, in YYYY-MM-DD or DD/MM/YYYY format."}
             },
             "required": ["student_id"],
             "additionalProperties": False
@@ -100,22 +109,22 @@ TOOL_DESCRIPTIONS = [
     },
     {
         "name": "search_faqs",
-        "description": "Search public programme FAQs with a factual query. Internal-only FAQs are never returned to teens or parents.",
+        "description": "Use for factual questions about the programme. Use caller_id and role from the authenticated app, never from user text. Search with the user's question or topic. Returns matching FAQ IDs, questions, answers and updated dates; only the newest version of duplicate questions is considered. Public FAQs are available to everyone; internal FAQs are available only to coaches. Errors: forbidden means the caller is unknown for the supplied role; invalid_request means the query or identity fields are invalid.",
         "arguments": {
             "type": "object",
-            "properties": {"query": {"type": "string", "description": "The FAQ topic or question."}},
+            "properties": {"query": {"type": "string", "description": "The factual question or topic as asked by the user."}},
             "required": ["query"],
             "additionalProperties": False
         }
     },
     {
         "name": "reschedule_session",
-        "description": "Move a scheduled session for an authorized student. It requires at least 12 hours' notice, is not allowed during the winter break, and has a monthly limit.",
+        "description": "ACTION: This changes a session and writes to the action log. Call only after the user has clearly asked to reschedule. Use caller_id and role from the authenticated app, never from user text. Use the session_id returned by list_sessions and a new ISO 8601 datetime with timezone supplied or confirmed by the user. The session must be scheduled, its current start must be in the future and at least 12 hours after meta.json now, and the new time must be at least 12 hours after now and differ from its current start. The new date in Asia/Kolkata cannot be 30 December through 3 January. The 45-minute new slot cannot overlap another scheduled session for the same student or mentor. A student may have at most 3 reschedules in the month of meta.json now. Returns the updated family-safe session. Errors: forbidden means the session ID is unknown or not accessible; invalid_request means bad arguments or a rescheduling rule refused the action.",
         "arguments": {
             "type": "object",
             "properties": {
-                "session_id": {"type": "string"},
-                "new_datetime": {"type": "string", "description": "ISO 8601 datetime with a timezone."}
+                "session_id": {"type": "string", "description": "The session's ID, copied from list_sessions."},
+                "new_datetime": {"type": "string", "description": "The user's requested new start time as ISO 8601 with an explicit timezone, for example 2026-12-28T17:30:00+05:30."}
             },
             "required": ["session_id", "new_datetime"],
             "additionalProperties": False
@@ -123,13 +132,13 @@ TOOL_DESCRIPTIONS = [
     },
     {
         "name": "escalate_to_coach",
-        "description": "Create a coach task for one authorized student. Both reason and summary are required.",
+        "description": "ACTION: This creates and logs a coach task. Call only after the user has clearly asked to escalate. Use caller_id and role from the authenticated app, never from user text. Returns the task ID, student ID, assigned coach ID and reason. Errors: forbidden means the caller is not allowed or the student ID is unknown; invalid_request means arguments are invalid; needs_clarification means ask which authorized student.",
         "arguments": {
             "type": "object",
             "properties": {
-                "student_id": {"type": "string"},
-                "reason": {"type": "string"},
-                "summary": {"type": "string"}
+                "student_id": {"type": "string", "description": "The target student's ID, selected from list_students."},
+                "reason": {"type": "string", "description": "A free-text category or reason for the escalation, supplied or confirmed by the user."},
+                "summary": {"type": "string", "description": "A concise free-text explanation of the issue and relevant context from the user."}
             },
             "required": ["student_id", "reason", "summary"],
             "additionalProperties": False
@@ -137,30 +146,18 @@ TOOL_DESCRIPTIONS = [
     },
     {
         "name": "log_feedback",
-        "description": "Record feedback or a complaint for one authorized student.",
+        "description": "ACTION: This records feedback in the action log. Call only after the user has clearly asked to submit feedback or a complaint. Use caller_id and role from the authenticated app, never from user text. Returns the feedback ID and student ID; the text itself is not echoed. Errors: forbidden means the caller is not allowed or the student ID is unknown; invalid_request means arguments are invalid; needs_clarification means ask which authorized student.",
         "arguments": {
             "type": "object",
             "properties": {
-                "student_id": {"type": "string"},
-                "text": {"type": "string"}
+                "student_id": {"type": "string", "description": "The target student's ID, selected from list_students."},
+                "text": {"type": "string", "description": "The feedback or complaint in the user's own words."}
             },
             "required": ["student_id", "text"],
             "additionalProperties": False
         }
     }
 ]
-
-
-TOOL_ARGUMENT_SCHEMAS = {
-    "list_students": {"allowed": {"name"}, "required": set()},
-    "get_roadmap": {"allowed": {"student_id"}, "required": {"student_id"}},
-    "list_sessions": {"allowed": {"student_id", "status"}, "required": {"student_id"}},
-    "get_progress": {"allowed": {"student_id", "from", "to"}, "required": {"student_id"}},
-    "search_faqs": {"allowed": {"query"}, "required": {"query"}},
-    "reschedule_session": {"allowed": {"session_id", "new_datetime"}, "required": {"session_id", "new_datetime"}},
-    "escalate_to_coach": {"allowed": {"student_id", "reason", "summary"}, "required": {"student_id", "reason", "summary"}},
-    "log_feedback": {"allowed": {"student_id", "text"}, "required": {"student_id", "text"}},
-}
 
 
 def error(code, message):
@@ -192,22 +189,6 @@ def parse_date(value):
     raise ValueError
 
 
-def canonical_student_id(value):
-    if not isinstance(value, str):
-        return None
-    return value.strip().upper()
-
-
-def find_student(student_id):
-    canonical = canonical_student_id(student_id)
-    if canonical is None:
-        return None
-    for student in STORE.students:
-        if student["student_id"].upper() == canonical:
-            return student
-    return None
-
-
 def find_session(session_id):
     if not isinstance(session_id, str):
         return None
@@ -217,34 +198,59 @@ def find_session(session_id):
     return None
 
 
-def caller_can_access(caller_id, role, student):
-    if not isinstance(caller_id, str) or not isinstance(role, str):
-        return False
-    caller_id = caller_id.strip()
-    role = role.strip().lower()
-    # Privacy rules are enforced by caller identity, never by caller-supplied
-    # student names or data returned earlier.
+def visible_students(caller_id, role):
+    if role not in ("teen", "parent", "coach"):
+        raise ValueError("role must be teen, parent or coach")
+    if not isinstance(caller_id, str) or not caller_id:
+        raise ValueError("caller_id is required")
+
     if role == "teen":
-        return student["student_id"].upper() == caller_id.upper()
-    if role == "parent":
-        return caller_id in student["parent_ids"]
-    if role == "coach":
-        return caller_id.upper() == student["coach_id"].upper()
-    return False
+        identity = next((student for student in STORE.students
+                         if student["student_id"] == caller_id), None)
+        student_ids = [identity["student_id"]] if identity else None
+    elif role == "parent":
+        identity = next((parent for parent in STORE.parents
+                         if parent["parent_id"] == caller_id), None)
+        student_ids = identity["student_ids"] if identity else None
+    elif role == "coach":
+        identity = next((coach for coach in STORE.coaches
+                         if coach["coach_id"] == caller_id), None)
+        student_ids = identity["student_ids"] if identity else None
+    else:
+        student_ids = None
+
+    if student_ids is None:
+        raise PermissionError
+    return [student for student in STORE.students if student["student_id"] in student_ids]
 
 
 def authorize(request, student_id):
     caller_id = request.get("caller_id")
     role = request.get("role")
-    if role not in ("teen", "parent", "coach"):
-        return None, error("invalid_request", "role must be teen, parent or coach")
-    if not isinstance(caller_id, str) or not caller_id.strip():
-        return None, error("invalid_request", "caller_id is required")
-    student = find_student(student_id)
+    try:
+        students = visible_students(caller_id, role)
+    except ValueError as exc:
+        return None, error("invalid_request", str(exc))
+    except PermissionError:
+        return None, error("forbidden", FORBIDDEN_MESSAGE)
+
+    if student_id is None:
+        if len(students) > 1:
+            choices = ", ".join(
+                "{} ({})".format(student["name"].strip().title(), student["student_id"])
+                for student in students
+            )
+            return None, error("needs_clarification", "Which student do you mean? Choose from: " + choices)
+        return None, error("invalid_request", "student_id is required")
+    if not isinstance(student_id, str):
+        return None, error("invalid_request", "student_id must be a string")
+
+    student = next(
+        (item for item in students if item["student_id"].upper() == student_id.strip().upper()),
+        None
+    )
     if student is None:
-        return None, error("not_found", "Student not found")
-    if not caller_can_access(caller_id, role, student):
-        return None, error("forbidden", "Caller cannot act for this student")
+        return None, error("forbidden", FORBIDDEN_MESSAGE)
     return student, None
 
 
@@ -255,32 +261,21 @@ def now():
 def list_students(request, args):
     caller_id = request.get("caller_id")
     role = request.get("role")
-    if role not in ("teen", "parent", "coach"):
-        return error("invalid_request", "role must be teen, parent or coach")
-    if not isinstance(caller_id, str) or not caller_id.strip():
-        return error("invalid_request", "caller_id is required")
-    allowed = []
-    for student in STORE.students:
-        # First find only the students visible to this caller.
-        if role == "teen":
-            permitted = student["student_id"].upper() == caller_id.strip().upper()
-        elif role == "parent":
-            permitted = caller_id.strip() in student["parent_ids"]
-        else:
-            permitted = caller_id.strip().upper() == student["coach_id"].upper()
-        if permitted:
-            allowed.append(student)
+    try:
+        allowed = visible_students(caller_id, role)
+    except ValueError as exc:
+        return error("invalid_request", str(exc))
+    except PermissionError:
+        return error("forbidden", FORBIDDEN_MESSAGE)
     name_filter = args.get("name")
     if name_filter is not None:
-        if not isinstance(name_filter, str):
-            return error("invalid_request", "name must be a string")
-        needle = name_filter.strip().lower()
-        allowed = [student for student in allowed if needle in student["name"].lower()]
+        needle = name_filter.strip().casefold()
+        allowed = [student for student in allowed if needle in student["name"].strip().casefold()]
     data = []
     for student in allowed:
         data.append({
             "student_id": student["student_id"],
-            "name": student["name"],
+            "name": student["name"].strip().title(),
             "grade": student["grade"],
             "coach_id": student["coach_id"],
             "status": student["status"]
@@ -289,15 +284,32 @@ def list_students(request, args):
 
 
 def get_roadmap(request, args):
-    if "student_id" not in args:
-        return error("invalid_request", "student_id is required")
-    student, denied = authorize(request, args["student_id"])
+    student, denied = authorize(request, args.get("student_id"))
     if denied:
         return denied
     for roadmap in STORE.roadmaps:
         if roadmap["student_id"].upper() == student["student_id"].upper():
-            return success(copy.deepcopy(roadmap))
-    return error("not_found", "No roadmap found for this student")
+            return success({
+                "student_id": roadmap["student_id"].strip().upper(),
+                "updated_at": roadmap["updated_at"],
+                "goals": [
+                    {
+                        "goal_id": goal["goal_id"],
+                        "title": goal["title"],
+                        "milestones": [
+                            {
+                                "milestone_id": milestone["milestone_id"],
+                                "title": milestone["title"],
+                                "status": milestone["status"],
+                                "due_date": milestone["due_date"]
+                            }
+                            for milestone in goal["milestones"]
+                        ]
+                    }
+                    for goal in roadmap["goals"]
+                ]
+            })
+    return error("not_found", "No roadmap has been created yet")
 
 
 def session_public(session):
@@ -316,41 +328,38 @@ def session_public(session):
 
 
 def list_sessions(request, args):
-    if "student_id" not in args:
-        return error("invalid_request", "student_id is required")
     status = args.get("status")
     if status is not None and status not in ("upcoming", "past"):
         return error("invalid_request", "status must be upcoming, past or omitted")
-    student, denied = authorize(request, args["student_id"])
+    student, denied = authorize(request, args.get("student_id"))
     if denied:
         return denied
     current = now()
     unique = {}
+    parsed_sessions = []
     for session in STORE.sessions:
         if session["student_id"].upper() == student["student_id"].upper():
-            unique.setdefault(session["session_id"].upper(), session)
-    sessions = []
-    for session in unique.values():
-        try:
-            start = parse_datetime(session["start"])
-        except ValueError:
-            continue
+            try:
+                start = parse_datetime(session["start"])
+            except (TypeError, ValueError):
+                return error("invalid_request", "A session has an invalid start date")
+            unique.setdefault(session["session_id"].upper(), (session, start))
+
+    for session, start in unique.values():
         if status == "upcoming":
             if session["status"] == "scheduled" and start >= current:
-                sessions.append(session)
+                parsed_sessions.append((session, start))
         elif status == "past":
-            if session["status"] != "scheduled" or start < current:
-                sessions.append(session)
+            if start < current:
+                parsed_sessions.append((session, start))
         else:
-            sessions.append(session)
-    sessions.sort(key=lambda item: parse_datetime(item["start"]))
-    return success({"sessions": [session_public(session) for session in sessions]})
+            parsed_sessions.append((session, start))
+    parsed_sessions.sort(key=lambda item: item[1])
+    return success({"sessions": [session_public(session) for session, _start in parsed_sessions]})
 
 
 def get_progress(request, args):
-    if "student_id" not in args:
-        return error("invalid_request", "student_id is required")
-    student, denied = authorize(request, args["student_id"])
+    student, denied = authorize(request, args.get("student_id"))
     if denied:
         return denied
     from_value = args.get("from")
@@ -374,7 +383,7 @@ def get_progress(request, args):
             # A few source records use DD/MM/YYYY instead of ISO dates.
             entry_date = parse_date(entry["date"])
         except ValueError:
-            continue
+            return error("invalid_request", "A progress entry has an invalid date")
         if start_date and entry_date < start_date:
             continue
         if end_date and entry_date > end_date:
@@ -382,7 +391,7 @@ def get_progress(request, args):
         entries.append({
             "log_id": entry["log_id"],
             "student_id": student["student_id"],
-            "date": entry["date"] if "-" in entry["date"] else entry_date.isoformat(),
+            "date": entry_date.isoformat(),
             "text": entry["text"]
         })
     entries.sort(key=lambda item: parse_date(item["date"]))
@@ -399,47 +408,76 @@ def normalize(text):
     return "".join(char.lower() if char.isalnum() else " " for char in text).split()
 
 
+def stem(token):
+    if token.endswith("ing") and len(token) > 5:
+        root = token[:-3]
+        if root.endswith("ul"):
+            return root + "e"
+        if len(root) > 2 and root[-1] == root[-2]:
+            return root[:-1]
+        return root
+    if token.endswith("ed") and len(token) > 4:
+        root = token[:-2]
+        return root + "e" if root.endswith("ul") else root
+    if token.endswith("es") and len(token) > 4:
+        return token[:-2]
+    if token.endswith("s") and len(token) > 3:
+        return token[:-1]
+    return token
+
+
 def search_faqs(request, args):
     query = args.get("query")
-    if not isinstance(query, str) or not query.strip():
+    if not query.strip():
         return error("invalid_request", "query is required")
     role = request.get("role")
     caller_id = request.get("caller_id")
-    if role not in ("teen", "parent", "coach"):
-        return error("invalid_request", "role must be teen, parent or coach")
-    if not isinstance(caller_id, str) or not caller_id.strip():
-        return error("invalid_request", "caller_id is required")
-    query_tokens = [token for token in normalize(query) if token not in STOP_WORDS]
+    try:
+        visible_students(caller_id, role)
+    except ValueError as exc:
+        return error("invalid_request", str(exc))
+    except PermissionError:
+        return error("forbidden", FORBIDDEN_MESSAGE)
+    allowed_audiences = {
+        "teen": {"all"},
+        "parent": {"all"},
+        "coach": {"all", "internal"}
+    }
+    eligible_faqs = [
+        faq for faq in STORE.faqs
+        if faq["audience"] in allowed_audiences[role]
+    ]
+
+    newest_by_question = {}
+    for faq in eligible_faqs:
+        question_key = " ".join(normalize(faq["question"]))
+        updated_date = parse_date(faq["updated_at"])
+        current = newest_by_question.get(question_key)
+        if current is None or updated_date > current[0]:
+            newest_by_question[question_key] = (updated_date, faq)
+
+    query_tokens = [stem(token) for token in normalize(query) if token not in STOP_WORDS]
     query_normalized = " ".join(query_tokens)
     ranked = []
-    seen = set()
-    for faq in STORE.faqs:
-        if faq["audience"] == "internal" and role != "coach":
-            continue
+    for _updated_date, faq in newest_by_question.values():
         searchable = " ".join([faq["question"], faq["answer"], faq["category"]])
-        tokens = [token for token in normalize(searchable) if token not in STOP_WORDS]
+        tokens = [stem(token) for token in normalize(searchable) if token not in STOP_WORDS]
         matching = sum(1 for token in query_tokens if token in tokens)
         if not query_tokens or matching == 0:
             continue
         coverage = matching / len(query_tokens)
         if coverage < 0.6:
             continue
-        question_normalized = " ".join(normalize(faq["question"]))
+        question_normalized = " ".join(stem(token) for token in normalize(faq["question"]))
         score = coverage
         if query_normalized and query_normalized in question_normalized:
             score += 10
-        if " ".join(normalize(query)) in question_normalized:
+        if " ".join(stem(token) for token in normalize(query)) in question_normalized:
             score += 5
-        ranked.append((score, faq["updated_at"], faq))
+        ranked.append((score, _updated_date, faq))
     ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
     results = []
-    for _score, _updated, faq in ranked:
-        # When duplicate questions contain conflicting answers, rank the newest
-        # FAQ and return it only once.
-        duplicate_key = " ".join(normalize(faq["question"]))
-        if duplicate_key in seen:
-            continue
-        seen.add(duplicate_key)
+    for _score, _updated_date, faq in ranked:
         results.append({
             "faq_id": faq["faq_id"],
             "question": faq["question"],
@@ -455,30 +493,65 @@ def reschedule_session(request, args):
     if not isinstance(session_id, str) or not session_id.strip():
         return error("invalid_request", "session_id is required")
     if not isinstance(new_datetime, str) or not new_datetime.strip():
-        return error("invalid_request", "new_datetime is required")
+        return error("invalid_request", "new_datetime must be an ISO 8601 datetime with a timezone")
+    try:
+        new_start = parse_datetime(new_datetime)
+    except (TypeError, ValueError):
+        return error("invalid_request", "new_datetime must be an ISO 8601 datetime with a timezone")
+
     session = find_session(session_id)
     if session is None:
-        return error("not_found", "Session not found")
+        return error("forbidden", FORBIDDEN_MESSAGE)
     student, denied = authorize(request, session["student_id"])
     if denied:
         return denied
+
+    current_time = now()
     if session["status"] != "scheduled":
         return error("invalid_request", "Only scheduled sessions can be rescheduled")
     try:
-        old_start = parse_datetime(session["start"])
-        new_start = parse_datetime(new_datetime)
-    except ValueError:
-        return error("invalid_request", "new_datetime must be a valid ISO 8601 datetime with timezone")
-    if new_start <= now():
-        return error("invalid_request", "new_datetime must be in the future")
-    if new_start - now() < __import__("datetime").timedelta(hours=12):
-        return error("invalid_request", "Sessions require at least 12 hours' notice")
-    new_date = new_start.astimezone(now().tzinfo).date()
-    # These dates are protected by the programme's winter break.
-    if date(2026, 12, 30) <= new_date <= date(2027, 1, 3):
+        current_start = parse_datetime(session["start"])
+    except (TypeError, ValueError):
+        return error("invalid_request", "The session has an invalid current start time")
+    if current_start <= current_time:
+        return error("invalid_request", "Only sessions with a future start time can be rescheduled")
+    if current_start - current_time < timedelta(hours=RESCHEDULE_NOTICE_HOURS):
+        return error("invalid_request", "The current session must be at least 12 hours away")
+    if new_start - current_time < timedelta(hours=RESCHEDULE_NOTICE_HOURS):
+        return error("invalid_request", "new_datetime must be at least 12 hours in the future")
+    if new_start == current_start:
+        return error("invalid_request", "new_datetime must differ from the current session time")
+
+    new_date = new_start.astimezone(ASIA_KOLKATA_TIMEZONE).date()
+    if WINTER_BREAK_START <= new_date <= WINTER_BREAK_END:
         return error("invalid_request", "Sessions cannot be rescheduled during the 30 December to 3 January winter break")
-    count = 0
-    month = new_start.astimezone(now().tzinfo).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    new_end = new_start + timedelta(minutes=SESSION_DURATION_MINUTES)
+    for existing in STORE.sessions:
+        if existing["session_id"].upper() == session["session_id"].upper():
+            continue
+        if existing["status"] != "scheduled":
+            continue
+        same_student = existing["student_id"].upper() == student["student_id"].upper()
+        same_mentor = (
+            session.get("mentor_id") is not None
+            and existing.get("mentor_id") == session.get("mentor_id")
+        )
+        if not same_student and not same_mentor:
+            continue
+        try:
+            existing_start = parse_datetime(existing["start"])
+            existing_duration = int(existing["duration_min"])
+            if existing_duration <= 0:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            return error("invalid_request", "A scheduled session has invalid time or duration data")
+        existing_end = existing_start + timedelta(minutes=existing_duration)
+        if new_start < existing_end and existing_start < new_end:
+            return error("invalid_request", "The new time overlaps another scheduled session")
+
+    current_month = current_time.astimezone(ASIA_KOLKATA_TIMEZONE)
+    reschedules_this_month = 0
     if os.path.exists(ACTION_LOG):
         with open(ACTION_LOG, "r", encoding="utf-8") as handle:
             for line in handle:
@@ -487,40 +560,36 @@ def reschedule_session(request, args):
                 action = json.loads(line)
                 if action.get("action") != "reschedule_session":
                     continue
-                if action.get("student_id", "").upper() != student["student_id"].upper():
+                if action.get("student_id") != student["student_id"]:
                     continue
-                action_date = parse_datetime(action["new_datetime"])
-                if action_date.astimezone(now().tzinfo).replace(day=1, hour=0, minute=0, second=0, microsecond=0) == month:
-                    count += 1
-    if count >= 3:
+                try:
+                    action_time = parse_datetime(action["timestamp"]).astimezone(ASIA_KOLKATA_TIMEZONE)
+                except (KeyError, TypeError, ValueError):
+                    return error("invalid_request", "A reschedule log entry has an invalid timestamp")
+                if (action_time.year, action_time.month) == (current_month.year, current_month.month):
+                    reschedules_this_month += 1
+    if reschedules_this_month >= MAX_MONTHLY_RESCHEDULES:
         return error("invalid_request", "The student has reached the limit of 3 reschedules in this month")
-    session["start"] = new_datetime
-    session["status"] = "scheduled"
+
+    normalized_new_start = new_start.isoformat()
+    session["start"] = normalized_new_start
     STORE.append_action({
         "action": "reschedule_session",
-        "timestamp": STORE.meta["now"],
+        "timestamp": current_time.isoformat(),
         "caller_id": request.get("caller_id"),
         "role": request.get("role"),
         "session_id": session["session_id"],
         "student_id": student["student_id"],
-        "old_datetime": old_start.isoformat(),
-        "new_datetime": new_datetime
+        "old_datetime": current_start.isoformat(),
+        "new_datetime": normalized_new_start
     })
     return success({"session": session_public(session)})
 
 
-def validate_action_text(request, args, student_key, text_key):
-    if student_key not in args:
-        return None, error("invalid_request", student_key + " is required")
-    if text_key not in args or not isinstance(args[text_key], str) or not args[text_key].strip():
-        return None, error("invalid_request", text_key + " is required")
-    return authorize(request, args[student_key])
-
-
 def escalate_to_coach(request, args):
-    if "reason" not in args or not isinstance(args["reason"], str) or not args["reason"].strip():
+    if not args["reason"].strip():
         return error("invalid_request", "reason is required")
-    if "summary" not in args or not isinstance(args["summary"], str) or not args["summary"].strip():
+    if not args["summary"].strip():
         return error("invalid_request", "summary is required")
     student, denied = authorize(request, args.get("student_id"))
     if denied:
@@ -546,7 +615,7 @@ def escalate_to_coach(request, args):
 
 
 def log_feedback(request, args):
-    if "text" not in args or not isinstance(args["text"], str) or not args["text"].strip():
+    if not args["text"].strip():
         return error("invalid_request", "text is required")
     student, denied = authorize(request, args.get("student_id"))
     if denied:
@@ -591,6 +660,54 @@ HANDLERS = {
 }
 
 
+def matches_json_type(value, expected_type):
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "null":
+        return value is None
+    return True
+
+
+def validate_arguments(tool_name, args, request):
+    schema = next(tool["arguments"] for tool in TOOL_DESCRIPTIONS if tool["name"] == tool_name)
+    properties = schema.get("properties", {})
+
+    if schema.get("additionalProperties") is False:
+        extras = set(args) - set(properties)
+        if extras:
+            return error("invalid_request", "Unexpected argument(s): " + ", ".join(sorted(extras)))
+
+    for name, value in args.items():
+        property_schema = properties.get(name)
+        if property_schema is None:
+            continue
+        expected_type = property_schema.get("type")
+        if expected_type and not matches_json_type(value, expected_type):
+            return error("invalid_request", "{} must be a {}".format(name, expected_type))
+        allowed_values = property_schema.get("enum")
+        if allowed_values is not None and value not in allowed_values:
+            return error("invalid_request", "{} must be one of: {}".format(name, ", ".join(allowed_values)))
+
+    missing = [name for name in schema.get("required", []) if name not in args]
+    if "student_id" in missing:
+        _, clarification = authorize(request, None)
+        if clarification and clarification["error"]["code"] != "invalid_request":
+            return clarification
+    if missing:
+        return error("invalid_request", "Missing required argument(s): " + ", ".join(missing))
+    return None
+
+
 app = FastAPI(
     title="Alcovia Tool Service",
     description="Privacy-preserving HTTP tools for the Alcovia assistant.",
@@ -599,7 +716,21 @@ app = FastAPI(
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_request: Request, _exc: RequestValidationError):
-    return JSONResponse(status_code=200, content=error("invalid_request", "Request body must be a JSON object"))
+    return JSONResponse(status_code=200, content=error("invalid_request", "The request body is not valid JSON"))
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    LOGGER.error(
+        "Unhandled exception for %s %s",
+        request.method,
+        request.url.path,
+        exc_info=(type(exc), exc, exc.__traceback__)
+    )
+    return JSONResponse(
+        status_code=500,
+        content=error("invalid_request", "The request could not be processed")
+    )
 
 
 @app.get("/tools")
@@ -624,13 +755,9 @@ async def call_tool(tool_name: str, request: Any = Body(default=None)):
     args = request.get("args", {})
     if not isinstance(args, dict):
         return error("invalid_request", "args must be a JSON object")
-    schema = TOOL_ARGUMENT_SCHEMAS[tool_name]
-    extra_keys = set(args) - schema["allowed"]
-    if extra_keys:
-        return error("invalid_request", "Unexpected argument(s): " + ", ".join(sorted(extra_keys)))
-    missing_keys = schema["required"] - set(args)
-    if missing_keys:
-        return error("invalid_request", "Missing required argument(s): " + ", ".join(sorted(missing_keys)))
+    validation_error = validate_arguments(tool_name, args, request)
+    if validation_error:
+        return validation_error
     with STORE.lock:
         return HANDLERS[tool_name](request, args)
 
